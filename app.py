@@ -1,0 +1,222 @@
+import pandas as pd
+from flask import Flask, render_template, request, jsonify
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from scipy.sparse import csr_matrix
+from sklearn.neighbors import NearestNeighbors
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+import numpy as np
+
+# --- Global Variables ---
+rmse, mae, precision = 0, 0, 0
+
+# --- Data Loading, Preprocessing, and Model Training ---
+def load_and_prepare_data():
+    global rmse, mae, precision
+
+    try:
+        netflix_overall = pd.read_csv('netflix_titles.csv').reset_index(drop=True)
+        netflix_data = netflix_overall.fillna('')
+        movies_data = pd.read_csv('movies.csv')
+        ratings_data = pd.read_csv('ratings.csv')
+    except FileNotFoundError:
+        print("One or more CSV files not found. Please check your project directory.")
+        return None
+
+    # --- Content-Based Filtering ---
+    def clean_data(x):
+        return str(x).lower().replace(" ", "")
+
+    def create_soup(x):
+        return x['title'] + ' ' + x['director'] + ' ' + x['cast'] + ' ' + x['listed_in'] + ' ' + x['description']
+
+    new_features = ['title', 'director', 'cast', 'listed_in', 'description']
+    netflix_data_content = netflix_data[new_features].copy()
+    for feature in new_features:
+        netflix_data_content[feature] = netflix_data_content[feature].apply(clean_data)
+
+    netflix_data_content['soup'] = netflix_data_content.apply(create_soup, axis=1)
+
+    tfidf = TfidfVectorizer(stop_words='english')
+    tfidf_matrix = tfidf.fit_transform(netflix_data_content['soup'])
+    cosine_sim2 = cosine_similarity(tfidf_matrix, tfidf_matrix)
+
+    netflix_data_content = netflix_data_content.reset_index()
+    indices = pd.Series(netflix_data_content.index, index=netflix_data_content['title'])
+
+    # --- Collaborative Filtering ---
+    try:
+        ratings_data_merged = pd.merge(ratings_data, movies_data, on='movieId')
+        ratings_pivot = ratings_data_merged.pivot_table(
+            index='userId', columns='title', values='rating'
+        ).fillna(0)
+
+        ratings_sparse = csr_matrix(ratings_pivot.values)
+        model_knn = NearestNeighbors(metric='cosine', algorithm='brute')
+        model_knn.fit(ratings_sparse)
+    except Exception as e:
+        print(f"Error during collaborative model training: {e}")
+        return None
+
+    # --- Model Evaluation ---
+    try:
+        train_data, test_data = train_test_split(ratings_data_merged, test_size=0.2, random_state=42)
+        train_pivot = train_data.pivot_table(index='userId', columns='title', values='rating').fillna(0)
+        train_sparse = csr_matrix(train_pivot.values)
+        model_knn_eval = NearestNeighbors(metric='cosine', algorithm='brute')
+        model_knn_eval.fit(train_sparse)
+
+        test_users = test_data['userId'].isin(train_pivot.index)
+        test_movies = test_data['title'].isin(train_pivot.columns)
+        test_data_filtered = test_data[test_users & test_movies].copy()
+
+        def get_predictions(user_id, item_title, model, pivot_table):
+            try:
+                user_index = pivot_table.index.get_loc(user_id)
+                item_index = pivot_table.columns.get_loc(item_title)
+                distances, indices_preds = model.kneighbors(
+                    pivot_table.iloc[user_index, :].values.reshape(1, -1), n_neighbors=10
+                )
+                predicted_rating = pivot_table.iloc[indices_preds.flatten(), item_index].mean()
+                return predicted_rating
+            except KeyError:
+                return np.nan
+
+        test_data_filtered['predicted_rating'] = test_data_filtered.apply(
+            lambda row: get_predictions(row['userId'], row['title'], model_knn_eval, train_pivot), axis=1
+        )
+        test_data_clean = test_data_filtered.dropna()
+        rmse = np.sqrt(mean_squared_error(test_data_clean['rating'], test_data_clean['predicted_rating']))
+        mae = mean_absolute_error(test_data_clean['rating'], test_data_clean['predicted_rating'])
+
+        def precision_at_k(predictions, k=10):
+            user_ratings = predictions.groupby('userId')['rating'].apply(list)
+            user_predictions = predictions.groupby('userId')['predicted_rating'].apply(list)
+            total_precision = 0
+            total_users = 0
+            for user_id in user_ratings.index:
+                actual = np.array(user_ratings[user_id])
+                predicted = np.array(user_predictions[user_id])
+                top_k_indices = predicted.argsort()[-k:][::-1]
+                relevant_items = actual[top_k_indices]
+                relevant_count = np.sum(relevant_items >= 4)
+                if len(top_k_indices) > 0:
+                    total_precision += relevant_count / len(top_k_indices)
+                    total_users += 1
+            return total_precision / total_users if total_users > 0 else 0
+
+        precision = precision_at_k(test_data_clean)
+    except Exception as e:
+        print(f"Error during model evaluation: {e}")
+        return None
+
+    return {
+        'netflix_overall': netflix_overall,
+        'netflix_data_content': netflix_data_content,
+        'cosine_sim': cosine_sim2,
+        'ratings_data_merged': ratings_data_merged,
+        'ratings_pivot': ratings_pivot,
+        'model_knn': model_knn,
+        'movies_data': movies_data,
+        'metrics': {'rmse': rmse, 'mae': mae, 'precision': precision}
+    }
+
+# --- Flask App ---
+app = Flask(__name__)
+project_data = load_and_prepare_data()
+
+@app.route('/')
+def home():
+    if project_data is None:
+        return "Error loading data. Check your CSV files and terminal for errors.", 500
+    return render_template('index.html')
+
+@app.route('/recommend', methods=['POST'])
+def recommend():
+    movie_title = request.form['movie_title']
+    user_id = int(request.form['user_id'])
+
+    content_recs = get_content_recommendations(
+        movie_title, project_data['cosine_sim'],
+        project_data['netflix_data_content'], project_data['netflix_overall']
+    )
+    collab_recs = get_collaborative_recommendations(
+        user_id, project_data['model_knn'],
+        project_data['ratings_pivot'], project_data['ratings_data_merged']
+    )
+
+    hybrid_recs = pd.concat([content_recs, collab_recs]).drop_duplicates().head(10)
+    metrics = project_data['metrics']
+
+    return render_template('result.html',
+                           movie=movie_title,
+                           user_id=user_id,
+                           recommendations=hybrid_recs,
+                           rmse=metrics['rmse'],
+                           mae=metrics['mae'],
+                           precision=metrics['precision'])
+
+@app.route('/rate', methods=['POST'])
+def rate_movie():
+    global project_data
+    try:
+        user_id = int(request.json.get('user_id'))
+        movie_title = request.json.get('movie_title')
+        rating = int(request.json.get('rating'))
+
+        movies_data = project_data['movies_data']
+        movie_id_map = movies_data[movies_data['title'] == movie_title]['movieId'].iloc[0]
+
+        new_rating = pd.DataFrame([{
+            'userId': user_id,
+            'movieId': movie_id_map,
+            'rating': rating,
+            'timestamp': pd.Timestamp.now().timestamp()
+        }])
+        new_rating.to_csv('ratings.csv', mode='a', header=False, index=False)
+
+        project_data = load_and_prepare_data()
+        if project_data is None:
+            return jsonify({'message': 'Error reloading models. Check terminal.'}), 500
+
+        return jsonify({'message': 'Rating received and model updated!'})
+    except Exception as e:
+        return jsonify({'message': f'Error processing request: {e}'}), 500
+
+# --- Recommendation Functions ---
+def get_content_recommendations(title, cosine_sim, netflix_data_content, netflix_overall):
+    title_cleaned = title.replace(' ', '').lower()
+    if title_cleaned not in netflix_data_content['title'].values:
+        return pd.DataFrame(columns=['title'])
+    idx = netflix_data_content[netflix_data_content['title'] == title_cleaned].index[0]
+    sim_scores = list(enumerate(cosine_sim[idx]))
+    sim_scores = sorted(sim_scores, key=lambda x: x[1], reverse=True)
+    sim_scores = sim_scores[1:11]
+    movie_indices = [i[0] for i in sim_scores]
+    content_result = netflix_overall.iloc[movie_indices]['title']
+    return content_result.to_frame()
+
+def get_collaborative_recommendations(user_id, model, ratings_pivot, ratings_data_merged):
+    try:
+        if user_id not in ratings_pivot.index:
+            return pd.DataFrame(columns=['title'])
+        user_index = ratings_pivot.index.get_loc(user_id)
+        distances, indices_collab = model.kneighbors(
+            ratings_pivot.iloc[user_index, :].values.reshape(1, -1), n_neighbors=10
+        )
+        similar_users = [ratings_pivot.index[i] for i in indices_collab.flatten()]
+        recommendations = pd.DataFrame()
+        for similar_user in similar_users:
+            user_ratings = ratings_data_merged.loc[
+                ratings_data_merged['userId'] == similar_user
+            ].sort_values(by='rating', ascending=False)
+            recommendations = pd.concat([recommendations, user_ratings]) \
+                               .drop_duplicates(subset=['title']).head(10)
+        return recommendations[['title']]
+    except Exception as e:
+        print(f"Error in collaborative filtering: {e}")
+        return pd.DataFrame(columns=['title'])
+
+if __name__ == '__main__':
+    app.run(debug=True)
