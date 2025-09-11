@@ -13,6 +13,36 @@
             <h1>Here are your recommendations....</h1>
         </div>
 
+        <table class="table table-striped">
+            <thead>
+                <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">Title</th>
+                    <th scope="col">Rate This</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for index, row in recommendations.iterrows() %}
+                <tr>
+                    <th scope="row">{{ index + 1 }}</th>
+                    <td>
+                        <a href="/details?movie_title={{ row['title'] | urlencode }}">{{ row['title'] }}</a>
+                    </td>
+                    <td>
+                        <select class="form-select" onchange="rateMovie({{ row['title'] | tojson }}, this.value)">
+                            <option value="">-- Rate --</option>
+                            <option value="5">5 Stars</option>
+                            <option value="4">4 Stars</option>
+                            <option value="3">3 Stars</option>
+                            <option value="2">2 Stars</option>
+                            <option value="1">1 Star</option>
+                        </select>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+
         <h2 class="text-center">Model Performance</h2>
         <div class="row text-center mb-5">
             <div class="col">
@@ -28,34 +58,6 @@
                 <p class="fs-4">{{ "{:.4f}".format(precision) }}</p>
             </div>
         </div>
-
-        <table class="table table-striped">
-            <thead>
-                <tr>
-                    <th scope="col">#</th>
-                    <th scope="col">Title</th>
-                    <th scope="col">Rate This</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for index, row in recommendations.iterrows() %}
-                <tr>
-                    <th scope="row">{{ index + 1 }}</th>
-                    <td>{{ row['title'] }}</td>
-                    <td>
-                        <select class="form-select" onchange="rateMovie({{ row['title'] | tojson }}, this.value)">
-                            <option value="">-- Rate --</option>
-                            <option value="5">5 Stars</option>
-                            <option value="4">4 Stars</option>
-                            <option value="3">3 Stars</option>
-                            <option value="2">2 Stars</option>
-                            <option value="1">1 Star</option>
-                        </select>
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
         
         <div id="feedback-message" class="alert d-none mt-3"></div>
         <a href="/" class="btn btn-secondary mt-3">Go Back</a>

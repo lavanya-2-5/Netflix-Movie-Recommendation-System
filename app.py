@@ -7,34 +7,57 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_squared_error, mean_absolute_error
 import numpy as np
+import re
 
 # --- Global Variables ---
 rmse, mae, precision = 0, 0, 0
+
+# --- Robust data cleaning function ---
+# This function is used to clean individual string values.
+def clean_movie_title(title):
+    # Ensure the input is a string, convert to lowercase
+    title = str(title).lower()
+    # Remove all non-alphanumeric characters (except spaces)
+    title = re.sub(r'[^a-z0-9\s]', '', title)
+    # Remove leading/trailing spaces and multiple spaces
+    title = ' '.join(title.split())
+    return title
 
 # --- Data Loading, Preprocessing, and Model Training ---
 def load_and_prepare_data():
     global rmse, mae, precision
 
     try:
-        netflix_overall = pd.read_csv('netflix_titles.csv').reset_index(drop=True)
-        netflix_data = netflix_overall.fillna('')
+        # Load the raw data
+        netflix_overall_raw = pd.read_csv('netflix_titles.csv').reset_index(drop=True)
         movies_data = pd.read_csv('movies.csv')
         ratings_data = pd.read_csv('ratings.csv')
     except FileNotFoundError:
         print("One or more CSV files not found. Please check your project directory.")
         return None
 
-    # --- Content-Based Filtering ---
-    def clean_data(x):
-        return str(x).lower().replace(" ", "")
+    # --- CRITICAL FIX: Create a CLEANED copy of netflix_overall for ALL lookups ---
+    # The 'title' column in netflix_overall is now the cleaned title
+    netflix_overall = netflix_overall_raw.copy()
+    netflix_overall['title'] = netflix_overall['title'].apply(clean_movie_title)
+    
+    # Clean the titles in the movies_data as well for consistency
+    movies_data['title'] = movies_data['title'].apply(clean_movie_title)
 
+    # Now that the titles are clean, proceed with the rest of the logic.
+    netflix_data = netflix_overall.fillna('')
+    
+    # --- Content-Based Filtering ---
+    # The old 'clean_data' function is no longer needed.
     def create_soup(x):
         return x['title'] + ' ' + x['director'] + ' ' + x['cast'] + ' ' + x['listed_in'] + ' ' + x['description']
 
     new_features = ['title', 'director', 'cast', 'listed_in', 'description']
     netflix_data_content = netflix_data[new_features].copy()
+    
+    # Apply the cleaning function to other content features
     for feature in new_features:
-        netflix_data_content[feature] = netflix_data_content[feature].apply(clean_data)
+        netflix_data_content[feature] = netflix_data_content[feature].apply(clean_movie_title)
 
     netflix_data_content['soup'] = netflix_data_content.apply(create_soup, axis=1)
 
@@ -61,6 +84,7 @@ def load_and_prepare_data():
 
     # --- Model Evaluation ---
     try:
+        # The titles in this merged data are also now consistently cleaned
         train_data, test_data = train_test_split(ratings_data_merged, test_size=0.2, random_state=42)
         train_pivot = train_data.pivot_table(index='userId', columns='title', values='rating').fillna(0)
         train_sparse = csr_matrix(train_pivot.values)
@@ -137,8 +161,11 @@ def recommend():
     movie_title = request.form['movie_title']
     user_id = int(request.form['user_id'])
 
+    # Use the cleaning function on the user's input before lookup
+    cleaned_movie_title = clean_movie_title(movie_title)
+
     content_recs = get_content_recommendations(
-        movie_title, project_data['cosine_sim'],
+        cleaned_movie_title, project_data['cosine_sim'],
         project_data['netflix_data_content'], project_data['netflix_overall']
     )
     collab_recs = get_collaborative_recommendations(
@@ -157,6 +184,32 @@ def recommend():
                            mae=metrics['mae'],
                            precision=metrics['precision'])
 
+# --- Finalized movie_details route ---
+@app.route('/details')
+def movie_details():
+    movie_title = request.args.get('movie_title')
+    netflix_overall = project_data['netflix_overall']
+    
+    # Use the robust cleaning function on the title from the URL
+    cleaned_query_title = clean_movie_title(movie_title)
+    
+    # Search for the movie using the pre-cleaned titles.
+    # The `netflix_overall` dataframe has a pre-cleaned 'title' column.
+    movie_info = netflix_overall[netflix_overall['title'] == cleaned_query_title]
+
+    if movie_info.empty:
+        # Fallback to a broader search if an exact match is not found
+        # This makes the search more resilient to minor variations.
+        movie_info = netflix_overall[netflix_overall['title'].str.contains(cleaned_query_title, na=False)]
+    
+    if movie_info.empty:
+        return "Movie not found!", 404
+        
+    details = movie_info.iloc[0].to_dict()
+    
+    return render_template('details.html', details=details)
+
+
 @app.route('/rate', methods=['POST'])
 def rate_movie():
     global project_data
@@ -166,7 +219,10 @@ def rate_movie():
         rating = int(request.json.get('rating'))
 
         movies_data = project_data['movies_data']
-        movie_id_map = movies_data[movies_data['title'] == movie_title]['movieId'].iloc[0]
+        # Use the cleaning function to ensure a consistent lookup
+        cleaned_movie_title = clean_movie_title(movie_title)
+        
+        movie_id_map = movies_data[movies_data['title'] == cleaned_movie_title]['movieId'].iloc[0]
 
         new_rating = pd.DataFrame([{
             'userId': user_id,
@@ -184,9 +240,10 @@ def rate_movie():
     except Exception as e:
         return jsonify({'message': f'Error processing request: {e}'}), 500
 
-# --- Recommendation Functions ---
+# --- Finalized Recommendation Functions ---
 def get_content_recommendations(title, cosine_sim, netflix_data_content, netflix_overall):
-    title_cleaned = title.replace(' ', '').lower()
+    # The title passed here is already cleaned from the recommend() route
+    title_cleaned = title
     if title_cleaned not in netflix_data_content['title'].values:
         return pd.DataFrame(columns=['title'])
     idx = netflix_data_content[netflix_data_content['title'] == title_cleaned].index[0]
@@ -194,6 +251,7 @@ def get_content_recommendations(title, cosine_sim, netflix_data_content, netflix
     sim_scores = sorted(sim_scores, key=lambda x: x[1], reverse=True)
     sim_scores = sim_scores[1:11]
     movie_indices = [i[0] for i in sim_scores]
+    # This now uses the pre-cleaned netflix_overall['title'] column for the final result
     content_result = netflix_overall.iloc[movie_indices]['title']
     return content_result.to_frame()
 
